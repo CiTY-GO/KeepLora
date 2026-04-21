@@ -149,6 +149,38 @@ class CustomCLIP(nn.Module):
 
         classifier.apply_weight(class_means)
 
+    @staticmethod
+    def _compute_routing_alpha(z: torch.Tensor, Wp_list) -> float:
+        """
+        Parameter-free routing: alpha = ||W_p W_p^T z|| / (||z|| + eps)
+        Higher alpha → z is closer to pretrained subspace → rely more on shared LoRA.
+        """
+        if not Wp_list or z is None:
+            return 0.5
+        Wp = Wp_list[0].to(z.device, dtype=z.dtype)
+        proj = Wp @ (Wp.T @ z)
+        alpha = proj.norm() / (z.norm() + 1e-6)
+        return float(alpha.clamp(0.0, 1.0))
+
+    def _apply_trajlora_routing(self, v_tuner, hidden_states):
+        """Compute alpha from mean [CLS] hidden state and broadcast to all TrajLoRA modules."""
+        if not hidden_states or not hasattr(v_tuner, 'trajlora_list'):
+            return
+        # Trajectory embedding: mean over all layers' [CLS] tokens, then mean over batch
+        z = torch.stack(hidden_states, dim=0).mean(0).mean(0)  # (d,)
+
+        # Get W_p list from traj_subspace if available
+        Wp_list = []
+        if hasattr(self, 'traj_subspace') and self.traj_subspace is not None:
+            Wp_list = self.traj_subspace.get_Wp_list('vit_q')
+
+        alpha = self._compute_routing_alpha(z, Wp_list)
+
+        for module_dict in v_tuner.trajlora_list:
+            if module_dict is not None:
+                for m in module_dict.values():
+                    m.set_alpha(alpha)
+
     def forward(self, image, use_tuner=True):
         res = {}
 
@@ -156,9 +188,24 @@ class CustomCLIP(nn.Module):
         text_features = self.text_encoder(tokenized_prompts, self.t_tuner if use_tuner else None)  # [bs*n_cls, model_dim]
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
 
-        image_features = self.image_encoder(image, self.v_tuner if use_tuner else None)  # [bs, model_dim]
+        v_tuner = self.v_tuner if use_tuner else None
+        use_trajlora = use_tuner and hasattr(v_tuner, 'trajlora_list') and any(
+            m is not None for m in v_tuner.trajlora_list
+        )
+
+        if use_trajlora:
+            # First pass: collect hidden states for routing (no grad needed)
+            with torch.no_grad():
+                _, hidden_states = self.image_encoder(
+                    image, v_tuner, return_hidden=True
+                )
+            self._apply_trajlora_routing(v_tuner, hidden_states)
+            image_features = self.image_encoder(image, v_tuner)
+        else:
+            image_features = self.image_encoder(image, v_tuner)  # [bs, model_dim]
+
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-        
+
         logit_scale = self.logit_scale.exp()
 
         logits = logit_scale * image_features @ text_features.t()  # [bs, n_cls]
@@ -170,7 +217,7 @@ class CustomCLIP(nn.Module):
 
         res["outputs"] = logits
         res["image_features"] = image_features
-        
+
         return res
 
     def update_classnames(self, task_id):
@@ -236,7 +283,29 @@ class CustomCLIP(nn.Module):
                     
                     W_o = W_o + delta_W_o.to(W_o.device, dtype=W_o.dtype) if delta_W_o is not None else W_o
                     attn.out_proj.weight.data.copy_(W_o)
-        print("KeepLoRA weight merging complete.")
+        # Vision TrajLoRA
+        for i, module_dict in enumerate(v_tuner.trajlora_list):
+            if module_dict is not None:
+                delta_W_q = module_dict['q'].get_delta_weight() if 'q' in module_dict else None
+                delta_W_k = module_dict['k'].get_delta_weight() if 'k' in module_dict else None
+                delta_W_v = module_dict['v'].get_delta_weight() if 'v' in module_dict else None
+
+                attn = peft_vit.blocks[i].attn
+                W_qkv = attn.in_proj_weight.data
+                W_q, W_k, W_v = W_qkv.chunk(3, dim=0)
+
+                W_q = W_q + delta_W_q.to(W_q.device, dtype=W_q.dtype) if delta_W_q is not None else W_q
+                W_k = W_k + delta_W_k.to(W_k.device, dtype=W_k.dtype) if delta_W_k is not None else W_k
+                W_v = W_v + delta_W_v.to(W_v.device, dtype=W_v.dtype) if delta_W_v is not None else W_v
+
+                attn.in_proj_weight.data.copy_(torch.cat([W_q, W_k, W_v], dim=0))
+
+                delta_W_o = module_dict['o'].get_delta_weight() if 'o' in module_dict else None
+                if delta_W_o is not None:
+                    W_o = attn.out_proj.weight
+                    attn.out_proj.weight.data.copy_(W_o + delta_W_o.to(W_o.device, dtype=W_o.dtype))
+
+        print("KeepLoRA/TrajLoRA weight merging complete.")
 
     def subtract_keeplora_weights(self):
         peft_vit = self.image_encoder
@@ -287,10 +356,32 @@ class CustomCLIP(nn.Module):
 
                     W_qkv_new = torch.cat([W_q, W_k, W_v], dim=0)
                     attn.in_proj_weight.data.copy_(W_qkv_new)
-                    
+
                     delta_W_o = module_dict['o'].get_delta_weight() if 'o' in module_dict else None
-                    
+
                     W_o = attn.out_proj.weight
-                    
+
                     W_o = W_o - delta_W_o.to(W_o.device, dtype=W_o.dtype) if delta_W_o is not None else W_o
                     attn.out_proj.weight.data.copy_(W_o)
+
+            # Vision TrajLoRA subtract
+            for i, module_dict in enumerate(v_tuner.trajlora_list):
+                if module_dict is not None:
+                    delta_W_q = module_dict['q'].get_delta_weight() if 'q' in module_dict else None
+                    delta_W_k = module_dict['k'].get_delta_weight() if 'k' in module_dict else None
+                    delta_W_v = module_dict['v'].get_delta_weight() if 'v' in module_dict else None
+
+                    attn = peft_vit.blocks[i].attn
+                    W_qkv = attn.in_proj_weight.data
+                    W_q, W_k, W_v = W_qkv.chunk(3, dim=0)
+
+                    W_q = W_q - delta_W_q.to(W_q.device, dtype=W_q.dtype) if delta_W_q is not None else W_q
+                    W_k = W_k - delta_W_k.to(W_k.device, dtype=W_k.dtype) if delta_W_k is not None else W_k
+                    W_v = W_v - delta_W_v.to(W_v.device, dtype=W_v.dtype) if delta_W_v is not None else W_v
+
+                    attn.in_proj_weight.data.copy_(torch.cat([W_q, W_k, W_v], dim=0))
+
+                    delta_W_o = module_dict['o'].get_delta_weight() if 'o' in module_dict else None
+                    if delta_W_o is not None:
+                        W_o = attn.out_proj.weight
+                        attn.out_proj.weight.data.copy_(W_o - delta_W_o.to(W_o.device, dtype=W_o.dtype))

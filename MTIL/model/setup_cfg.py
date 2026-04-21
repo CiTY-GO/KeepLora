@@ -51,6 +51,19 @@ def extend_cfg(cfg):
 
     cfg.classifier = None  # 'LinearClassifier' or 'CosineClassifier' or None
 
+    # TrajLoRA settings
+    cfg.v_trajlora = None           # list of positions, e.g. ['q', 'k', 'v', 'o']
+    cfg.v_trajlora_r_shared = 8     # rank for shared LoRA (A_s, B_s)
+    cfg.v_trajlora_r_specific = 8   # rank for specific LoRA (A_t, B_t)
+    cfg.v_traj_threshold = 0.85     # variance threshold for trajectory subspace
+    cfg.v_wp_rank_ratio = 0.5       # fraction of singular values for W_p
+
+    cfg.t_trajlora = None
+    cfg.t_trajlora_r_shared = 8
+    cfg.t_trajlora_r_specific = 8
+    cfg.t_traj_threshold = 0.85
+    cfg.t_wp_rank_ratio = 0.5
+
 
 def setup_cfg(args):
     cfg = CN()

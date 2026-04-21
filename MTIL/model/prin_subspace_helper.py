@@ -1,6 +1,88 @@
 from model.customClip import CustomCLIP
 
 
+def init_trajlora_subspace_helper(cfg):
+    """Build layer_names list for TrajSubspace based on config."""
+    layer_names = []
+    if getattr(cfg, 'v_trajlora', None) is not None:
+        for k in cfg.v_trajlora:
+            layer_names.append(f'vit_{k}')
+    if getattr(cfg, 't_trajlora', None) is not None:
+        for k in cfg.t_trajlora:
+            layer_names.append(f'text_{k}')
+    return layer_names
+
+
+def get_pretrained_weight_dict(model: CustomCLIP, layer_names: list):
+    """
+    Extract pretrained weight matrices for W_p initialization.
+    Returns {layer_name: [W_layer0, ...]} where W is (d_out, d_in).
+    """
+    weight_dict = {}
+    emb_dim = model.image_encoder.positional_embedding.shape[1]
+
+    for name in layer_names:
+        if name.startswith('vit_'):
+            proj = name[4:]
+            matrix_list = []
+            for block in model.image_encoder.blocks:
+                W = block.attn.in_proj_weight.detach()
+                if proj == 'q':
+                    matrix_list.append(W[:emb_dim, :])
+                elif proj == 'k':
+                    matrix_list.append(W[emb_dim:2*emb_dim, :])
+                elif proj == 'v':
+                    matrix_list.append(W[2*emb_dim:, :])
+                elif proj == 'o':
+                    matrix_list.append(block.attn.out_proj.weight.detach())
+            weight_dict[name] = matrix_list
+
+        elif name.startswith('text_'):
+            proj = name[5:]
+            emb_dim_t = model.text_encoder.positional_embedding.shape[1]
+            matrix_list = []
+            for block in model.text_encoder.blocks:
+                W = block.attn.in_proj_weight.detach()
+                if proj == 'q':
+                    matrix_list.append(W[:emb_dim_t, :])
+                elif proj == 'k':
+                    matrix_list.append(W[emb_dim_t:2*emb_dim_t, :])
+                elif proj == 'v':
+                    matrix_list.append(W[2*emb_dim_t:, :])
+                elif proj == 'o':
+                    matrix_list.append(block.attn.out_proj.weight.detach())
+            weight_dict[name] = matrix_list
+
+    return weight_dict
+
+
+def get_accumulated_hidden_matrix_list(model: CustomCLIP, layer_names: list):
+    """
+    Extract accumulated hidden state matrices from TrajLoRA modules.
+    Returns {layer_name: [H_layer0, ...]} where H is (d_in, B*L).
+    """
+    hidden_dict = {}
+
+    for name in layer_names:
+        if name.startswith('vit_'):
+            proj = name[4:]
+            matrix_list = []
+            for module_dict in model.v_tuner.trajlora_list:
+                if module_dict is not None and proj in module_dict:
+                    matrix_list.append(module_dict[proj].accumulated_hidden)
+            hidden_dict[name] = matrix_list
+
+        elif name.startswith('text_'):
+            proj = name[5:]
+            matrix_list = []
+            for module_dict in model.t_tuner.trajlora_list:
+                if module_dict is not None and proj in module_dict:
+                    matrix_list.append(module_dict[proj].accumulated_hidden)
+            hidden_dict[name] = matrix_list
+
+    return hidden_dict
+
+
 def init_prin_subspace_helper(cfg):
     prin_subspace_name_list = []
     threshold_dict = {}

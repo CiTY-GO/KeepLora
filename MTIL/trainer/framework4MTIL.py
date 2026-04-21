@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from model.customClip import CustomCLIP, load_clip_to_cpu
 from model.utils import cal_MTIL_metrics
 from model.prin_subspace import PrinSubspace
+from model.traj_subspace import TrajSubspace
 from model import prin_subspace_helper
 
 from trainer.trainer import Trainer
@@ -32,6 +33,21 @@ class Framework4MTIL:
         if not cfg.zero_shot:
             self.prin_subspace_name_list, self.threshold_dict, self.threshold_dict2 = prin_subspace_helper.init_prin_subspace_helper(cfg)
             self.prin_subspace = PrinSubspace(prin_subspace_name_list=self.prin_subspace_name_list, log_txt=self.log_txt)
+
+            # TrajLoRA subspace
+            v_trajlora = getattr(cfg, 'v_trajlora', None)
+            t_trajlora = getattr(cfg, 't_trajlora', None)
+            if v_trajlora or t_trajlora:
+                traj_layer_names = prin_subspace_helper.init_trajlora_subspace_helper(cfg)
+                self.traj_subspace = TrajSubspace(
+                    layer_names=traj_layer_names,
+                    log_txt=self.log_txt,
+                    max_rank=128,
+                )
+                # Attach to model so routing can access W_p
+                self.model.traj_subspace = self.traj_subspace
+            else:
+                self.traj_subspace = None
 
     def _init_logger(self):
         with open(self.metric_writer_path, 'w') as f:
@@ -110,6 +126,9 @@ class Framework4MTIL:
             self.evaluate_all(datasets, acc_list)
             return
 
+        v_trajlora = getattr(cfg, 'v_trajlora', None)
+        t_trajlora = getattr(cfg, 't_trajlora', None)
+
         for task_id in range(len(datasets['train'])):
             print(f"Training for task {task_id + 1} has started.")
             self.update_classnames(task_id)
@@ -125,9 +144,22 @@ class Framework4MTIL:
                 self.prin_subspace.update_prin_subspace(mat_list_dict=feature_matrix,
                                     threshold_dict=self.threshold_dict2)
 
+            # TrajLoRA: initialize W_p from pretrained weights before first task
+            if task_id == 0 and self.traj_subspace is not None:
+                traj_layer_names = list(self.traj_subspace.layer_names)
+                weight_dict = prin_subspace_helper.get_pretrained_weight_dict(self.model, traj_layer_names)
+                self.traj_subspace.init_pretrained_subspace(
+                    weight_dict,
+                    rank_ratio=getattr(cfg, 'v_wp_rank_ratio', 0.5),
+                )
+
             epoch = cfg.optim.epoch_list[task_id]
 
-            trainer.train_one_task(accum_loader, train_loader, epoch, self.prin_subspace.prin_subspace_dict)
+            trainer.train_one_task(
+                accum_loader, train_loader, epoch,
+                self.prin_subspace.prin_subspace_dict,
+                traj_subspace=self.traj_subspace,
+            )
             self.save_model(trainer)    # merge and save
             self.load_model(trainer)
 
@@ -138,10 +170,23 @@ class Framework4MTIL:
                 self.prin_subspace.update_prin_subspace(mat_list_dict=feature_matrix,
                                     threshold_dict=self.threshold_dict)
 
+            # TrajLoRA: accumulate hidden states and update trajectory subspace
+            if (v_trajlora or t_trajlora) and self.traj_subspace is not None:
+                trainer.trajlora_helper.release_hidden_buffers()
+                trainer.trajlora_helper.accumulate_hidden_for_task(accum_loader)
+                hidden_matrix = prin_subspace_helper.get_accumulated_hidden_matrix_list(
+                    self.model, list(self.traj_subspace.layer_names)
+                )
+                self.traj_subspace.update_traj_subspace(
+                    hidden_matrix,
+                    threshold=getattr(cfg, 'v_traj_threshold', 0.85),
+                )
+                trainer.trajlora_helper.release_hidden_buffers()
+
             print(f"Evaluation for task {task_id + 1} has started.")
             self.evaluate_all(trainer, datasets, acc_list)
 
-            del trainer, accum_loader, train_loader, feature_matrix
+            del trainer, accum_loader, train_loader
             gc.collect()
             torch.cuda.empty_cache()
             

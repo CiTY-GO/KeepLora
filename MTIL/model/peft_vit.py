@@ -73,9 +73,32 @@ class ViT_Tuner(nn.Module):
         else:
             keeplora_list = nn.ModuleList([None] * n_layers)
 
+        # Initialize TrajLoRA modules
+        use_trajlora = getattr(cfg, 'v_trajlora', None)
+        if use_trajlora:
+            valid_trajlora_keys = {'q', 'k', 'v', 'o'}
+            if not set(use_trajlora).issubset(valid_trajlora_keys):
+                raise ValueError(f"v_trajlora can only contain a subset of {valid_trajlora_keys}, got {use_trajlora}")
+            r_shared = getattr(cfg, 'v_trajlora_r_shared', 8)
+            r_specific = getattr(cfg, 'v_trajlora_r_specific', 8)
+            trajlora_list = nn.ModuleList([
+                *[None] * _start,
+                *[nn.ModuleDict({
+                    k: TrajLoRAModule(
+                        in_dim=emb_dim, out_dim=emb_dim,
+                        r_shared=r_shared, r_specific=r_specific,
+                        lora_alpha=1, dtype=dtype,
+                    ) for k in use_trajlora
+                }) for _ in range(_start, _end)],
+                *[None] * (n_layers - _end),
+            ])
+        else:
+            trajlora_list = nn.ModuleList([None] * n_layers)
+
         # To be optimized
         self.block_tuned = block_tuned
         self.keeplora_list = keeplora_list
+        self.trajlora_list = trajlora_list
 
         param_names = self.cfg.v_svd_param_names
         alphas = self.cfg.v_svd_alphas
@@ -153,7 +176,20 @@ class Peft_ViT(nn.Module):
     def dtype(self):
         return self.patch_embedding.weight.dtype
 
-    def forward(self, x: torch.Tensor, tuner: ViT_Tuner=None, accumulate_mode: bool = False):
+    def forward(
+        self,
+        x: torch.Tensor,
+        tuner: ViT_Tuner = None,
+        accumulate_mode: bool = False,
+        return_hidden: bool = False,
+    ):
+        """
+        Args:
+            accumulate_mode: if True, accumulate input features/hidden states for
+                             subspace construction (no LoRA output applied).
+            return_hidden:   if True, also return list of per-layer [CLS] hidden states
+                             (used by TrajLoRA routing).
+        """
         x = x.to(self.dtype)
         x = self.patch_embedding(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
@@ -167,14 +203,13 @@ class Peft_ViT(nn.Module):
         _emb_dim = x.shape[2]
 
         n_layers = len(self.blocks)
+        hidden_states = []  # collect [CLS] hidden states per layer for routing
 
         for i in range(n_layers):
             block = self.blocks[i]
 
-            if tuner is not None:
-                keeplora = tuner.keeplora_list[i]
-            else:
-                keeplora = None
+            keeplora = tuner.keeplora_list[i] if tuner is not None else None
+            trajlora = tuner.trajlora_list[i] if tuner is not None else None
 
             _seq_len_after_vpt = x.shape[1]
 
@@ -218,10 +253,25 @@ class Peft_ViT(nn.Module):
                     k = k + keeplora["k"](x) if 'k' in keeplora else k
                     v = v + keeplora["v"](x) if 'v' in keeplora else v
 
+            if trajlora is not None:
+                if accumulate_mode:
+                    # Accumulate hidden states for trajectory subspace construction
+                    x_nld = x.permute(1, 0, 2)  # LND -> NLD
+                    if 'q' in trajlora:
+                        trajlora['q'].accumulate_hidden(x_nld)
+                    if 'k' in trajlora:
+                        trajlora['k'].accumulate_hidden(x_nld)
+                    if 'v' in trajlora:
+                        trajlora['v'].accumulate_hidden(x_nld)
+                else:
+                    q = q + trajlora["q"](x) if 'q' in trajlora else q
+                    k = k + trajlora["k"](x) if 'k' in trajlora else k
+                    v = v + trajlora["v"](x) if 'v' in trajlora else v
+
             q = q.contiguous().view(q.shape[0], q.shape[1] * _num_heads, _head_dim).transpose(0, 1)
             k = k.contiguous().view(k.shape[0], k.shape[1] * _num_heads, _head_dim).transpose(0, 1)
             v = v.contiguous().view(v.shape[0], v.shape[1] * _num_heads, _head_dim).transpose(0, 1)
-            
+
             attn_mask = block.attn_mask.to(dtype=x.dtype, device=x.device) if block.attn_mask is not None else None
             x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
 
@@ -234,6 +284,16 @@ class Peft_ViT(nn.Module):
                     x = x_hat
                 else:
                     x = x_hat + keeplora["o"](x) if 'o' in keeplora else x_hat
+            elif trajlora is not None:
+                x_hat = F.linear(x, _attn_out_proj_weight, _attn_out_proj_bias)
+                if accumulate_mode:
+                    # x here is post-attention, shape (L*B, d) — reshape for accumulation
+                    x_lb = x.view(_seq_len_after_vpt, _bsz, _emb_dim).permute(1, 0, 2)  # NLD
+                    if 'o' in trajlora:
+                        trajlora['o'].accumulate_hidden(x_lb)
+                    x = x_hat
+                else:
+                    x = x_hat + trajlora["o"](x) if 'o' in trajlora else x_hat
             else:
                 x = F.linear(x, _attn_out_proj_weight, _attn_out_proj_bias)
 
@@ -246,19 +306,25 @@ class Peft_ViT(nn.Module):
             identity = x
 
             x = _ln_2(x)
-            
+
             x = F.linear(x, _mlp_in_proj_weight, _mlp_in_proj_bias)
-            
+
             x = _mlp_act(x)
-            
+
             x = F.linear(x, _mlp_out_proj_weight, _mlp_out_proj_bias)
-            
+
             x = x + identity
             x = x.permute(1, 0, 2)  # LND -> NLD
+
+            # Collect [CLS] token hidden state for routing (NLD[:, 0, :])
+            if return_hidden:
+                hidden_states.append(x[:, 0, :].detach())  # (B, d)
 
         x = x[:, 0, :]
         x = self.ln_post(x)
         x = x @ self.proj
 
+        if return_hidden:
+            return x, hidden_states
         return x
 

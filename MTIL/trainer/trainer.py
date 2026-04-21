@@ -13,7 +13,7 @@ from torch.nn import functional as F
 from torch.amp import GradScaler, autocast
 
 from model.customClip import CustomCLIP
-from model.keeplora_helper import KeepLoRAHelper
+from model.keeplora_helper import KeepLoRAHelper, TrajLoRAHelper
 from model.utils import AverageMeter
 
 class Trainer:
@@ -25,6 +25,10 @@ class Trainer:
         self.task_id = task_id  # Only used for output and log
         if cfg.v_keeplora or cfg.t_keeplora:
             self.keeplora_helper = KeepLoRAHelper(model=self.model, v_keeplora=cfg.v_keeplora, t_keeplora=cfg.t_keeplora, prec=cfg.prec, device=self.device)
+        v_trajlora = getattr(cfg, 'v_trajlora', None)
+        t_trajlora = getattr(cfg, 't_trajlora', None)
+        if v_trajlora or t_trajlora:
+            self.trajlora_helper = TrajLoRAHelper(model=self.model, v_trajlora=v_trajlora, t_trajlora=t_trajlora, prec=cfg.prec, device=self.device)
 
     def estimate_gradient(
         self,
@@ -257,6 +261,90 @@ class Trainer:
         
         print("KeepLoRA matrix initialization using gradients complete.")
 
+    def init_trajlora_with_grad(self, named_grads, traj_subspace):
+        """
+        Initialize TrajLoRA matrices:
+          - A_t (specific): SVD of gradient projected onto residual subspace
+          - A_s (shared):   SVD of gradient in W_p subspace (first task only)
+        Both A matrices are frozen after initialization; only B matrices train.
+        """
+        cfg = self.cfg
+        v_trajlora = getattr(cfg, 'v_trajlora', None)
+        t_trajlora = getattr(cfg, 't_trajlora', None)
+
+        print("Initializing TrajLoRA matrices using gradients...")
+
+        def _init_proj(module, G_sub, r, Wp=None, is_shared_init=False):
+            """SVD-initialize one LoRA module from gradient G_sub (d_in, d_out)."""
+            if is_shared_init and Wp is not None:
+                # Shared LoRA: project gradient into W_p subspace
+                Wp_dev = Wp.to(G_sub.device, dtype=G_sub.dtype)
+                G_use = Wp_dev @ (Wp_dev.T @ G_sub)
+            else:
+                # Specific LoRA: project gradient to residual subspace
+                G_use = G_sub
+
+            U, S, V = torch.svd_lowrank(G_use.float(), q=4 * r, niter=4)
+            A = U[:, :r]
+            B = V.T[:r, :] * S[:r].unsqueeze(1)
+            return A, B
+
+        if v_trajlora:
+            for block_idx in range(len(self.model.v_tuner.trajlora_list)):
+                module_dict = self.model.v_tuner.trajlora_list[block_idx]
+                if module_dict is None:
+                    continue
+
+                in_proj_key = f"image_encoder.blocks.{block_idx}.attn.in_proj_weight"
+                out_proj_key = f"image_encoder.blocks.{block_idx}.attn.out_proj.weight"
+
+                if in_proj_key in named_grads:
+                    G = named_grads[in_proj_key]
+                    emb_dim = G.shape[0] // 3
+
+                    for proj_type, offset in [('q', 0), ('k', emb_dim), ('v', 2 * emb_dim)]:
+                        if proj_type not in module_dict or proj_type not in v_trajlora:
+                            continue
+
+                        G_sub = G[offset:offset + emb_dim, :].T.float()  # (d_in, d_out)
+
+                        # Project to residual subspace for specific LoRA
+                        G_proj = traj_subspace.project_gradient(G_sub, f'vit_{proj_type}', block_idx)
+
+                        r_sp = cfg.v_trajlora_r_specific
+                        A_t, B_t = _init_proj(module_dict[proj_type], G_proj, r_sp)
+                        module_dict[proj_type].lora_A_specific.copy_(A_t.to(module_dict[proj_type].lora_A_specific.device))
+                        module_dict[proj_type].lora_B_specific.data.copy_(B_t.to(module_dict[proj_type].lora_B_specific.device))
+
+                        # Shared LoRA: only initialize on first task
+                        if self.task_id == 0:
+                            Wp = traj_subspace.get_Wp(f'vit_{proj_type}', block_idx)
+                            r_sh = cfg.v_trajlora_r_shared
+                            A_s, B_s = _init_proj(module_dict[proj_type], G_sub, r_sh, Wp=Wp, is_shared_init=True)
+                            module_dict[proj_type].lora_A_shared.copy_(A_s.to(module_dict[proj_type].lora_A_shared.device))
+                            module_dict[proj_type].lora_B_shared.data.copy_(B_s.to(module_dict[proj_type].lora_B_shared.device))
+
+                if out_proj_key in named_grads and 'o' in module_dict and 'o' in v_trajlora:
+                    G_o = named_grads[out_proj_key]
+                    emb_dim = G_o.shape[0]
+                    G_sub = G_o[:emb_dim, :].T.float()
+
+                    G_proj = traj_subspace.project_gradient(G_sub, 'vit_o', block_idx)
+
+                    r_sp = cfg.v_trajlora_r_specific
+                    A_t, B_t = _init_proj(module_dict['o'], G_proj, r_sp)
+                    module_dict['o'].lora_A_specific.copy_(A_t.to(module_dict['o'].lora_A_specific.device))
+                    module_dict['o'].lora_B_specific.data.copy_(B_t.to(module_dict['o'].lora_B_specific.device))
+
+                    if self.task_id == 0:
+                        Wp = traj_subspace.get_Wp('vit_o', block_idx)
+                        r_sh = cfg.v_trajlora_r_shared
+                        A_s, B_s = _init_proj(module_dict['o'], G_sub, r_sh, Wp=Wp, is_shared_init=True)
+                        module_dict['o'].lora_A_shared.copy_(A_s.to(module_dict['o'].lora_A_shared.device))
+                        module_dict['o'].lora_B_shared.data.copy_(B_s.to(module_dict['o'].lora_B_shared.device))
+
+        print("TrajLoRA matrix initialization complete.")
+
     def build_optimizer(self, num_epochs, steps_per_epoch):
         cfg = self.cfg
 
@@ -307,16 +395,26 @@ class Trainer:
         self.scaler = GradScaler(enabled=cfg.prec == "amp")
 
 
-    def train_one_task(self, accum_loader, train_loader, num_epochs, prin_subspace_dict):
+    def train_one_task(self, accum_loader, train_loader, num_epochs, prin_subspace_dict,
+                       traj_subspace=None):
         cfg = self.cfg
-        
+
         if cfg.v_keeplora or cfg.t_keeplora:
             self.keeplora_helper.reset_keeplora()
             gradients = self.estimate_gradient(accum_loader, device=self.device)
             self.init_keeplora_with_grad(gradients, prin_subspace_dict)
             self.model.subtract_keeplora_weights()
             self.model.zero_grad()
+            torch.cuda.empty_cache()
 
+        v_trajlora = getattr(cfg, 'v_trajlora', None)
+        t_trajlora = getattr(cfg, 't_trajlora', None)
+        if (v_trajlora or t_trajlora) and traj_subspace is not None:
+            self.trajlora_helper.reset_specific_lora()
+            gradients = self.estimate_gradient(accum_loader, device=self.device)
+            self.init_trajlora_with_grad(gradients, traj_subspace)
+            self.model.subtract_keeplora_weights()  # also subtracts TrajLoRA delta
+            self.model.zero_grad()
             torch.cuda.empty_cache()
 
         if cfg.classifier:

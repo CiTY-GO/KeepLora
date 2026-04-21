@@ -1,0 +1,38 @@
+dataset_root: "/your_dataset_path/MTIL"
+model_backbone_name: 'ViT-B/16'
+prec: "amp"
+input_size: (224, 224)
+dataset: "MTIL"
+add_info: "trajlora_order1"
+seed: 42
+eval_only: False
+
+tasks: ['Aircraft', 'Caltech101', 'CIFAR100', 'DTD', 'EuroSAT', 'Flowers', 'Food', 'MNIST', 'OxfordPet', 'StanfordCars', 'SUN397']
+
+optim:
+  batch_size: 64
+  name: "AdamW"
+  lr: 1e-3
+  weight_decay: 0.01
+  epoch_list: [10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 5]
+  lr_scheduler: "OneCycleLR"
+
+# Disable original KeepLoRA
+v_keeplora: null
+t_keeplora: null
+v_adapter_dim: null
+t_adapter_dim: null
+
+# TrajLoRA settings
+v_trajlora: ['q', 'k', 'v', 'o']   # vision encoder positions
+t_trajlora: null                    # text encoder (disabled for ablation; enable for full version)
+v_trajlora_r_shared: 8              # rank for shared LoRA (A_s, B_s) — captures general skills
+v_trajlora_r_specific: 8            # rank for specific LoRA (A_t, B_t) — captures task-specific
+v_traj_threshold: 0.85              # variance threshold for trajectory subspace M_t
+v_wp_rank_ratio: 0.5                # fraction of pretrained weight singular values for W_p
+
+# Subspace thresholds (used by original prin_subspace; set to 0 to disable)
+v_prin_subspace_threshold: 0.0
+t_prin_subspace_threshold: 0.0
+v_prin_subspace_threshold2: 0.0
+t_prin_subspace_threshold2: 0.0
